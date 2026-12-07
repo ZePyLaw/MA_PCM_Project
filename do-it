@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Compiles everything with GCC and runs all the tests.
+#
+#   ./do-it              optimised build, unit tests, end-to-end TSP checks
+#   ./do-it --sanitize   also runs the tests under ThreadSanitizer and
+#                        AddressSanitizer/UBSan (slower, needs libtsan/libasan)
+#
+# Exits with a non-zero status as soon as something fails.
+# The performance measurements are not run here: see scripts/bench.sh.
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+SANITIZE=0
+[[ "${1:-}" == "--sanitize" ]] && SANITIZE=1
+
+NPROC=$(nproc 2>/dev/null || echo 4)
+TSP=./build/tsp
+
+step() { printf '\n== %s\n' "$*"; }
+
+step "build (optimised): $(make -s print-flags)"
+make clean >/dev/null
+make -j"$NPROC" all
+
+step "unit tests"
+make test
+
+# Runs tsp; tsp itself exits with status 2 if a result differs from the
+# expected length, which stops this script (set -e).
+run() { echo "+ tsp $*"; "$TSP" "$@" -q | cut -d, -f2,4-13; }
+
+step "TSP end-to-end: every runner, bound and merge policy must agree"
+for instance in "data/dj11.tsp" "data/dj38.tsp -n 12" "data/dj38.tsp -n 14"; do
+	# shellcheck disable=SC2086
+	expected=$("$TSP" $instance -m direct -q | cut -d, -f12)
+	echo "# $instance: expected length $expected"
+	# shellcheck disable=SC2086
+	run $instance -m partitioned -e "$expected"
+	for threads in 1 2 "$NPROC" $((4 * NPROC)); do
+		for bound in global thread; do
+			for merge in queued inline; do
+				# shellcheck disable=SC2086
+				run $instance -m parallel -t "$threads" -b "$bound" -g "$merge" -e "$expected"
+			done
+		done
+	done
+	for depth in 0 1 5; do
+		# shellcheck disable=SC2086
+		run $instance -m parallel -t "$NPROC" -d "$depth" -e "$expected"
+	done
+done
+
+step "TSP: extreme task size (every level split, millions of tiny tasks)"
+expected=$("$TSP" data/dj11.tsp -m direct -q | cut -d, -f12)
+run data/dj11.tsp -m parallel -t "$NPROC" -d 30 -e "$expected"
+
+step "TSP: 1 thread explores the tree in the same order as the partitioned runner"
+p=$("$TSP" data/dj38.tsp -n 13 -m partitioned -q | cut -d, -f14)
+q=$("$TSP" data/dj38.tsp -n 13 -m parallel -t 1 -q | cut -d, -f14)
+echo "explored nodes: partitioned $p, parallel(1 thread) $q"
+[[ "$p" == "$q" ]] || { echo "ERROR: different exploration order"; exit 1; }
+
+if [[ $SANITIZE == 1 ]]; then
+	step "ThreadSanitizer"
+	make tsan-test
+	step "AddressSanitizer + UBSan"
+	make asan-test
+fi
+
+printf '\ndo-it: ALL TESTS PASSED\n'

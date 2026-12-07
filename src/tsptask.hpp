@@ -4,17 +4,19 @@
 #include <climits>
 #include <cstdint>
 #include <iostream>
-#include <mutex>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "tspgraph.hpp"
 #include "task.hpp"
+#include "worker_context.hpp"
 
 // NOTE: this header uses C++17 inline variables.
 
 /*****************************************************************
-  TSPPath class, used in TSPTask
+  TSPPath class, used in TSPTask  (unchanged from tsptask-v4)
   Should call (static) TSPPath::setup() using a TSPGraph before
   creating TSPPath objects.
   Methods:
@@ -114,63 +116,184 @@ inline std::ostream& operator<<(std::ostream& os, const TSPPath& t) {
 
 class TSPTask;
 
-// Reuses TSPTask objects instead of new/delete.
-// Member functions are defined after TSPTask, which is incomplete here.
+/*****************************************************************
+  TSPAllocator: reuses TSPTask objects instead of new/delete.
+
+  Thread safety: every thread has its own free list (thread_local),
+  so nothing is shared and no synchronisation is needed. A task
+  allocated by one thread can be freed by another one (merge() runs
+  on whichever worker gets the merge); it simply moves to that
+  thread's list. Each list is capped (extra tasks are deleted) so
+  that unbalanced allocations and frees cannot make it grow forever.
+ *****************************************************************/
+
 class TSPAllocator {
 public:
-    TSPAllocator() = default;
-    TSPAllocator(const TSPAllocator&) = delete;
-    TSPAllocator& operator=(const TSPAllocator&) = delete;
+	TSPAllocator() = default;
+	TSPAllocator(const TSPAllocator&) = delete;
+	TSPAllocator& operator=(const TSPAllocator&) = delete;
 
-    TSPTask* reusealloc(TSPTask* task, int node);
-    void reusefree(TSPTask* task);
+	TSPTask* reusealloc(TSPTask* task, int node);
+	void reusefree(TSPTask* task);
+
+private:
+	static constexpr std::size_t MAX_CACHED = 1024;
+	struct FreeList {
+		std::vector<TSPTask*> tasks;
+		~FreeList(); // deletes what is left when the thread ends
+	};
+	static FreeList& local() {
+		static thread_local FreeList list;
+		return list;
+	}
 };
 
 // single shared instance (one definition across all translation units)
 inline TSPAllocator tspAllocator;
 
+/*****************************************************************
+  Bound and best circuit, shared by all the tasks.
+
+  BoundMode::Global (one bound for the program): an atomic<int> with
+    the length of the best circuit known by any thread. Lowered with
+    a CAS loop (atomic minimum). All accesses are `relaxed`: a thread
+    that reads an old (larger) value only prunes less, which is still
+    correct; the final result is read after join(), which
+    synchronises with every worker.
+  BoundMode::PerThread (one bound per thread): each thread prunes
+    with the best circuit it has found itself. No sharing at all.
+
+  In both modes, each thread stores its best circuit in its own slot
+  (TSPThreadState, one cache line apart). In Global mode a thread
+  writes its slot only when its CAS lowered the global bound, so the
+  best slot always holds the circuit whose length is the bound.
+  result() takes the minimum over the slots, after the run.
+  No mutex anywhere.
+
+  Each slot also counts the nodes explored by its thread (calls of
+  the recursive search), to compare the work done by different runs
+  (parallel branch-and-bound can explore more, or fewer, nodes than
+  the sequential search).
+ *****************************************************************/
+
+enum class BoundMode { Global, PerThread };
+
+inline const char* to_string(BoundMode m) {
+	return m == BoundMode::Global ? "global" : "thread";
+}
+
+// The global bound, alone on its cache line.
+struct alignas(64) TSPSharedBound {
+	std::atomic<int> value{INT_MAX};
+};
+
+struct alignas(64) TSPThreadState {
+	TSPPath best;
+	std::uint64_t nodes = 0;
+	TSPThreadState() { best.maximise(); }
+};
 
 /*****************************************************************
   TSPTask class, extends Task
-  Should call (static) TSPPath::setup() using a TSPGraph before
-  creating TSPPath objects.
+  Should call (static) TSPPath::setup() using a TSPGraph, then
+  TSPTask::configure(), before creating TSPTask objects.
   Methods:
+    configure(threads, mode) prepares one slot per thread, resets
+      the result; call it before every run (not during a run)
     reusealloc()/reusefree() replace new/delete (reuse tasks)
     cutoff(c) sets a cutoff size (from the end of a full path)
-    result() gets the result after solve() or merge()
-    reset_result() forgets the best path (shared by all tasks), call it
-      before running the same problem again
+    result() gets the best path after the run
+    reset_result() forgets the best path, call it before running the
+      same problem again
+    explored_nodes() total number of nodes explored by the last run
  *****************************************************************/
 
-class TSPTask : public Task {
+/*****************************************************************
+  Alignment of TSPTask objects. solve() modifies _path (inside the
+  task object) at every node of the search. Sub-tasks created by one
+  split() are allocated next to each other and then solved at the
+  same time by different threads: without alignment, two of them
+  share a cache line at their boundary (false sharing). 64 = one task
+  per cache line boundary; build with -DPCM_TASK_ALIGN=8 to measure
+  the effect (make DEFS=-DPCM_TASK_ALIGN=8).
+ *****************************************************************/
+#ifndef PCM_TASK_ALIGN
+#define PCM_TASK_ALIGN 64
+#endif
+
+class alignas(PCM_TASK_ALIGN) TSPTask : public Task {
 
 private:
-	static inline TSPPath _shortest = [] { TSPPath s; s.maximise(); return s; }();
+	static inline TSPSharedBound _bound;
+	static inline std::unique_ptr<TSPThreadState[]> _states;
+	static inline int _nstates = 0;
+	static inline BoundMode _mode = BoundMode::Global;
 
-	static inline std::atomic<int> _best_distance{INT_MAX};
-	static inline std::mutex _best_mutex;
-
-	static int best_distance() {
-	    return _best_distance.load(std::memory_order_relaxed);
-	}
-
-	void try_update_best() {
-	    if (_path.distance() >= best_distance())
-	        return;
-
-	    std::lock_guard<std::mutex> lock(_best_mutex);
-
-	    if (_path.distance() < _shortest.distance()) {
-	        _shortest = _path;
-
-	        _best_distance.store(
-	            _path.distance(),
-	            std::memory_order_relaxed
-	        );
-	    }
-	}
 	TSPPath _path;
 	int _cutoff_size;
+
+	static TSPThreadState& state() {
+		int id = tl_worker_id;
+		if (id < 0 || id >= _nstates)
+			throw std::runtime_error("TSPTask::configure() not called for "
+				+ std::to_string(id + 1) + " threads");
+		return _states[id];
+	}
+
+	template <bool GLOBAL>
+	static int bound(const TSPThreadState& st) {
+		if constexpr (GLOBAL)
+			return _bound.value.load(std::memory_order_relaxed);
+		else
+			return st.best.distance();
+	}
+
+	static int bound(const TSPThreadState& st, BoundMode m) {
+		return m == BoundMode::Global ? bound<true>(st) : bound<false>(st);
+	}
+
+	// _path is a full circuit (back to FIRST_NODE)
+	template <bool GLOBAL>
+	void record(TSPThreadState& st) {
+		int d = _path.distance();
+		if constexpr (GLOBAL) {
+			int cur = _bound.value.load(std::memory_order_relaxed);
+			while (d < cur) {
+				if (_bound.value.compare_exchange_weak(cur, d,
+						std::memory_order_relaxed, std::memory_order_relaxed)) {
+					st.best = _path;
+					return;
+				}
+			}
+		} else {
+			if (d < st.best.distance())
+				st.best = _path;
+		}
+	}
+
+	// The sequential branch-and-bound of tsptask-v4 (same order, same
+	// pruning tests), with the bound read through bound<GLOBAL>().
+	template <bool GLOBAL>
+	void search(TSPThreadState& st) {
+		++st.nodes;
+		if (_path.distance() >= bound<GLOBAL>(st))
+			return; // cannot beat the best path
+		if (_path.size() == TSPPath::full()) {
+			_path.push(TSPPath::FIRST_NODE); // last node = first node
+			if (_path.distance() < bound<GLOBAL>(st))
+				record<GLOBAL>(st);
+			_path.pop();
+		} else {
+			for (int i=0; i<TSPPath::full(); i++) {
+				if (!_path.contains(i)) {
+					_path.push(i);
+					if (_path.distance() < bound<GLOBAL>(st))
+						search<GLOBAL>(st);
+					_path.pop();
+				}
+			}
+		}
+	}
 
 public:
 	TSPTask() { _cutoff_size = TSPPath::full(); }
@@ -184,32 +307,52 @@ public:
 
 	// cutoff set, expressed as a distance from full path
 	void cutoff(int c) { _cutoff_size = TSPPath::full() - c; }
-	TSPPath& result() { return _shortest; }
-	
-	static void reset_result() {
-	    // Call only when no worker threads are running.
-	    std::lock_guard<std::mutex> lock(_best_mutex);
 
-	    _shortest = TSPPath();
-	    _shortest.maximise();
-
-	    _best_distance.store(
-	        INT_MAX,
-	        std::memory_order_relaxed
-	    );
+	// Not thread-safe: call it before a run, never during one.
+	static void configure(int threads, BoundMode mode) {
+		if (threads < 1)
+			throw std::invalid_argument("TSPTask::configure(): threads must be >= 1");
+		_states.reset(new TSPThreadState[threads]);
+		_nstates = threads;
+		_mode = mode;
+		_bound.value.store(INT_MAX, std::memory_order_relaxed);
 	}
 
+	static void reset_result() { configure(_nstates > 0 ? _nstates : 1, _mode); }
+
+	static TSPPath best_path() {
+		TSPPath best;
+		best.maximise();
+		for (int i = 0; i < _nstates; ++i)
+			if (_states[i].best.distance() < best.distance())
+				best = _states[i].best;
+		return best;
+	}
+
+	static std::uint64_t explored_nodes() {
+		std::uint64_t n = 0;
+		for (int i = 0; i < _nstates; ++i)
+			n += _states[i].nodes;
+		return n;
+	}
+
+	static std::uint64_t explored_nodes(int thread) {
+		return thread >= 0 && thread < _nstates ? _states[thread].nodes : 0;
+	}
+
+	TSPPath result() const { return best_path(); }
 
 	// Task interface implementation: split, merge, solve, write
 
 	int split(TaskCollection* collection) override {
 		collection->clear();
 		if (_path.size() >= _cutoff_size) return 0;
+		TSPThreadState& st = state();
 		int count = 0;
 		for (int i=0; i<TSPPath::full(); i++) {
 			if (!_path.contains(i)) {
 				TSPTask* t = tspAllocator.reusealloc(this, i);
-				if (t->_path.distance() >= best_distance()) {
+				if (t->_path.distance() >= bound(st, _mode)) {
 					tspAllocator.reusefree(t); // cannot beat the best path
 					continue;
 				}
@@ -220,7 +363,7 @@ public:
 		return count;
 	}
 
-	// Results are kept in the shared _shortest, so merging only
+	// Results are kept in the per-thread slots, so merging only
 	// has to recycle the sub-tasks.
 	void merge(TaskCollection* collection) override {
 		while (collection->size()) {
@@ -229,49 +372,41 @@ public:
 		}
 	}
 
-void solve() override {
-    if (_path.distance() >= best_distance())
-        return;
-
-    if (_path.size() == TSPPath::full()) {
-
-        // Close the circuit by returning to the first city.
-        _path.push(TSPPath::FIRST_NODE);
-
-        try_update_best();
-
-        _path.pop();
-
-    } else {
-        for (int i = 0; i < TSPPath::full(); i++) {
-
-            if (!_path.contains(i)) {
-                _path.push(i);
-
-                if (_path.distance() < best_distance())
-                    solve();
-
-                _path.pop();
-            }
-        }
-    }
-}
-
+	void solve() override {
+		TSPThreadState& st = state();
+		if (_mode == BoundMode::Global)
+			search<true>(st);
+		else
+			search<false>(st);
+	}
 
 	void write(std::ostream& os) const override {
 		os << "Task(c=" << _cutoff_size << ')' << _path;
 	}
 };
 
-inline TSPTask* TSPAllocator::reusealloc(
-    TSPTask* task, int node) {
+inline TSPAllocator::FreeList::~FreeList() {
+	for (TSPTask* t : tasks)
+		delete t;
+}
 
-    TSPTask* p = new TSPTask();
-    p->reuse(task, node);
-    return p;
+inline TSPTask* TSPAllocator::reusealloc(TSPTask* task, int node) {
+	std::vector<TSPTask*>& list = local().tasks;
+	TSPTask* p = nullptr;
+	if (list.empty()) {
+		p = new TSPTask();
+	} else {
+		p = list.back();
+		list.pop_back();
+	}
+	p->reuse(task, node);
+	return p;
 }
 
 inline void TSPAllocator::reusefree(TSPTask* task) {
-    delete task;
+	std::vector<TSPTask*>& list = local().tasks;
+	if (list.size() < MAX_CACHED)
+		list.push_back(task);
+	else
+		delete task;
 }
-

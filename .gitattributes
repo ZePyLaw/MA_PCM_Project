@@ -1,0 +1,9 @@
+# Scripts must keep LF line endings to run on Linux (Xeon Phi).
+*.sh     text eol=lf
+do-it    text eol=lf
+Makefile text eol=lf
+*.gp     text eol=lf
+*.tsp    text eol=lf
+*.cpp    text eol=lf
+*.hpp    text eol=lf
+*.pdf    binary
