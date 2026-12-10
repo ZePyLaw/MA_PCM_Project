@@ -306,6 +306,8 @@ Les chiffres détaillés et les CSV originaux sont conservés dans
 profondeur 6 pour 17 villes, ordre inverse, fusion `queued`,
 sans pinning.
 
+[Test de charge à 20 villes](N20_STRESS_2026-12-10.md)
+
 ## 6. Réserves et prochaines étapes
 
 1. **Référence séquentielle :** il n'existe qu'un seul temps direct par taille, y compris pour 17 villes (1000,23 s). Pour des chiffres de speed-up définitifs, refaire plusieurs mesures directes dans les mêmes conditions. **Attention :** une exécution prend ici environ **17 minutes**.
