@@ -261,13 +261,58 @@ done | tee results/stealing-n17-depth6-5reps.csv
 
 **Règles expérimentales :** une seule instance TSP par campagne ; temps direct du `DirectTaskRunner` comme dénominateur du speed-up ; même compilation et mêmes options ; plusieurs répétitions ; courbes de speed-up **et d'efficacité** avec axes linéaires ; progression arithmétique des threads de 1 à 256 pour la campagne finale ; vérification automatique de la distance via `-e`. Réserver la machine et être seul pour les mesures.
 
+### 5.1. Dernières expériences et décisions
+
+Les expériences suivantes ont été réalisées le 10 décembre 2026
+sur `phi-2`, avec `dj38.tsp`, 17 villes, 256 threads,
+profondeur 6, borne globale et sans pinning.
+
+| Expérience | Variante | Temps médian |
+|---|---|---:|
+| Ordre des enfants | Inverse, version stable | **9.74535 s** |
+| Ordre des enfants | Direct, expérimental | 22.02790 s |
+| Fusion | `queued` | 9.89910 s |
+| Fusion | `inline` | 9.78705 s |
+
+Chaque variante comporte trois répétitions et tous les résultats
+sont corrects (`3249`, `ok`).
+
+L'ordre direct est **2.26 fois plus lent** et
+explore **2.27 fois plus de nœuds**.
+Le choix de l'ordre inverse est donc confirmé pour cette instance.
+
+L'écart entre `queued` et `inline` est faible au regard de
+la variabilité observée. Nous conservons `queued`.
+
+L'instrumentation de l'ordonnanceur a montré environ **99,24 %**
+de récupérations locales parmi les tâches récupérées.
+Ce chiffre provient d'une exécution instrumentée et ne doit
+pas être interprété comme une mesure du temps CPU.
+
+Les tests Chase-Lev ont été répétés cinq fois avec succès.
+Les tests du runner couvrent quatre formes d'arbres,
+sept nombres de threads, trois répétitions et les deux
+politiques de fusion.
+
+Une tentative à **20 villes**, 256 threads et profondeur 6,
+a atteint la limite de **900,04 secondes** (`timeout`, code 124).
+Aucun résultat optimal n'a été obtenu durant ce test.
+Un dépassement de temps ne démontre pas un défaut de correction.
+
+Les chiffres détaillés et les CSV originaux sont conservés dans
+[les expériences complémentaires](EXPERIMENTS_2026-12-10.md).
+
+**Configuration stable retenue :** Chase-Lev, borne globale,
+profondeur 6 pour 17 villes, ordre inverse, fusion `queued`,
+sans pinning.
+
 ## 6. Réserves et prochaines étapes
 
 1. **Référence séquentielle :** il n'existe qu'un seul temps direct par taille, y compris pour 17 villes (1000,23 s). Pour des chiffres de speed-up définitifs, refaire plusieurs mesures directes dans les mêmes conditions. **Attention :** une exécution prend ici environ **17 minutes**.
 2. **Instance finale :** l'énoncé demande un temps direct de 10 à 15 min. L'instance 17 villes du `dj38.tsp` prend 16 min 40, légèrement trop longtemps. Trouver une variante du problème appropriée ou discuter avec le professeur de cette différence avant de figer la campagne finale.
 3. **Courbes finales :** produire la montée en charge de 1 à 256 threads avec progression arithmétique (pas de 8 ou 16), avec au moins trois répétitions par point. Les figures actuelles de 17 villes portent sur **256 threads uniquement** ; elles ne remplacent pas les courbes finales demandées.
 4. **Mesurer le coût de l'ordonnanceur :** ajouter des compteurs par worker de `pop_bottom()` réussis, `steal_top()` réussis/échoués et repli sur la pile centrale ; évaluer la contention, les temps d'inactivité et la capacité des deques. Mesurer aussi le coût de cette instrumentation.
-5. **Validation de concurrence :** stresser les courses du dernier élément d'une deque, les vols multiples, la réutilisation de frames et la terminaison à 256 workers ; revue ciblée des ordres mémoire avant merge. Les tests ne prouvent pas tous les ordonnancements possibles.
+5. **Validation de concurrence :** les tests répétés Chase-Lev et TaskRunner passent. Une réussite des tests ne remplace pas la revue des ordres mémoire et des interleavings possibles.
 6. **Reproductibilité :** capturer les mesures directement sur `phi-2` en CSV avec commit Git, date, version du compilateur, options et réservation exclusive. Les CSV de ce dossier ont été **reconstitués à partir des sorties terminal conservées dans la conversation**.
 
 ## 7. Sources et fichiers de ce dossier
