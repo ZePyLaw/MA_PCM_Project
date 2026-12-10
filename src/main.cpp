@@ -18,10 +18,11 @@
 
   Usage: tsp <file.tsp> [options]
     -n N      keep the first N cities of the file (default: all, <= 32)
-    -m MODE   direct | partitioned | parallel | all     (default: all)
+    -m MODE   direct | partitioned | parallel | stealing | all  (default: all)
               direct      DirectTaskRunner (sequential reference)
               partitioned PartitionedTaskStackRunner (sequential split)
-              parallel    ParallelTaskRunner (lock-free pool)
+              parallel    ParallelTaskRunner (shared lock-free pool)
+              stealing    ParallelTaskRunner (per-worker Chase-Lev deques)
               all         the three, results compared
     -t T      worker threads for parallel (default: hardware threads)
     -d D      split depth: the first D levels of the tree are split
@@ -75,7 +76,7 @@ const char* csv_header() {
 [[noreturn]] void usage(const char* prog, const std::string& error = "") {
 	if (!error.empty())
 		std::cerr << "error: " << error << "\n";
-	std::cerr << "Usage: " << prog << " <file.tsp> [-n cities] [-m direct|partitioned|parallel|all]\n"
+	std::cerr << "Usage: " << prog << " <file.tsp> [-n cities] [-m direct|partitioned|parallel|stealing|all]\n"
 	          << "       [-t threads] [-d depth] [-b global|thread] [-g queued|inline]\n"
 	          << "       [-e expected] [-r reps] [-p] [-k capacity] [-P file|-] [-q] [-H]\n";
 	std::exit(1);
@@ -107,7 +108,7 @@ Options parse(int argc, char** argv) {
 			o.cities = int(parse_long(prog, value("-n"), "cities", 1, TSPPath::MAX_GRAPH));
 		} else if (a == "-m") {
 			o.mode = value("-m");
-			if (o.mode != "direct" && o.mode != "partitioned" && o.mode != "parallel" && o.mode != "all")
+			if (o.mode != "direct" && o.mode != "partitioned" && o.mode != "parallel" && o.mode != "stealing" && o.mode != "all")
 				usage(prog, "unknown mode " + o.mode);
 		} else if (a == "-t") {
 			o.threads = int(parse_long(prog, value("-t"), "threads", 1, 4096));
@@ -288,7 +289,8 @@ int main(int argc, char** argv) {
 
 		const bool direct = (o.mode == "direct" || o.mode == "all");
 		const bool partit = (o.mode == "partitioned" || o.mode == "all");
-		const bool parallel = (o.mode == "parallel" || o.mode == "all");
+		const bool stealing = (o.mode == "stealing");
+		const bool parallel = (o.mode == "parallel" || o.mode == "all" || stealing);
 
 		if (o.quiet == false)
 			std::cout << "# " << o.file << ": " << n << " cities, depth " << o.depth
@@ -300,7 +302,8 @@ int main(int argc, char** argv) {
 		std::unique_ptr<ParallelTaskRunner> runner;
 		if (parallel) {
 			runner = std::make_unique<ParallelTaskRunner>(o.threads, o.merge,
-				std::uint32_t(o.capacity), o.pin);
+				std::uint32_t(o.capacity), o.pin,
+				stealing ? Scheduler::Stealing : Scheduler::Central);
 			runner->set_profiling(!o.profile.empty());
 		}
 		std::unique_ptr<std::ofstream> profile_out;
@@ -351,7 +354,7 @@ int main(int argc, char** argv) {
 				TSPTask task;
 				task.cutoff(cutoff);
 				runner->run(&task);
-				Run run{"parallel", o.threads, runner->duration(), task.result(),
+				Run run{stealing ? "stealing" : "parallel", o.threads, runner->duration(), task.result(),
 				        TSPTask::explored_nodes(), runner->stats()};
 				all_ok &= report(o, n, rep, run, expected);
 				if (!o.profile.empty())

@@ -17,13 +17,16 @@
 #endif
 
 #include "backoff.hpp"
+#include "chase_lev_deque.hpp"
 #include "task.hpp"
 #include "work_pool.hpp"
 #include "worker_context.hpp"
 
 /*****************************************************************
-  ParallelTaskRunner: a fixed pool of std::thread workers that take
-  all their tasks from one shared lock-free WorkPool.
+  ParallelTaskRunner: a fixed pool of std::thread workers.
+  Scheduler::Central uses the shared lock-free WorkPool ready stack.
+  Scheduler::Stealing uses one Chase-Lev deque per worker, plus the
+  shared ready stack for initial injection and bounded-deque overflow.
 
   Worker loop:
     f = pool.pop()
@@ -34,14 +37,14 @@
                   explored in the same depth-first order as
                   DirectTaskRunner (same bounds found at the same time)
     f is a Merge frame: merge(children), then complete(f)
-    pool empty and closed -> stop
+    no local/shared/stealable tasks and pool closed -> stop
 
   complete(f): recycle f; decrement the parent's `remaining`
   (acq_rel). Only the worker that brings it to 0 goes on, so merge()
   is called exactly once and after all the sub-tasks:
-    - MergePolicy::Queued (default): the parent is pushed back into
-      the pool as a Merge task; the merge is executed by whichever
-      worker pops it. Workers only ever run tasks taken from the pool.
+    - MergePolicy::Queued (default): the parent is scheduled as a
+      Merge task through the selected scheduler and processed by
+      whichever worker retrieves it.
     - MergePolicy::Inline: the worker calls merge() itself, then
       completes the parent (and so on up the tree). Saves one
       push/pop per split, but runs the merge outside the pool.
@@ -53,6 +56,7 @@
  *****************************************************************/
 
 enum class MergePolicy { Queued, Inline };
+enum class Scheduler { Central, Stealing };
 
 class ParallelTaskRunner : public TaskRunner {
 public:
@@ -98,14 +102,21 @@ public:
 	explicit ParallelTaskRunner(int threads,
 	                            MergePolicy merge = MergePolicy::Queued,
 	                            std::uint32_t capacity = 0,
-	                            bool pin = false)
+	                            bool pin = false,
+	                            Scheduler scheduler = Scheduler::Central)
 		: _threads(check_threads(threads)),
 		  _merge(merge),
 		  _pin(pin),
+		  _scheduler(scheduler),
 		  _pool(capacity ? capacity : default_capacity(threads)),
 		  _workers(threads) {
 		for (Worker& w : _workers)
 			w.cache.reserve(4 * WorkPool::BATCH);
+		if (_scheduler == Scheduler::Stealing) {
+			_deques.reserve(threads);
+			for (int i = 0; i < threads; ++i)
+				_deques.push_back(std::make_unique<ChaseLevDeque>());
+		}
 	}
 
 	int threads() const { return _threads; }
@@ -117,8 +128,11 @@ public:
 			w.cache.clear();
 			w.stats = Stats{};
 			w.prof = Profile{};
+			w.victim_cursor = 0;
 		}
 		_pool.reset();
+		for (auto& dq : _deques)
+			dq->reset();
 
 		TaskRunner::startTimer();
 		_t0 = Clock::now();
@@ -159,6 +173,7 @@ private:
 		WorkPool::LocalCache cache;
 		Stats stats;
 		Profile prof;
+		std::uint32_t victim_cursor = 0;
 	};
 
 	double since_start(Clock::time_point t) const {
@@ -185,7 +200,7 @@ private:
 		Backoff idle(IDLE_SPIN_MAX);
 		try {
 			for (;;) {
-				std::uint32_t f = _pool.pop();
+				std::uint32_t f = pop_work(id);
 				if (f != WorkPool::NIL) {
 					idle.reset();
 					if (_profiling)
@@ -279,8 +294,23 @@ private:
 	}
 
 	void push_subtasks(std::uint32_t f, Frame& fr, int n, Worker& w) {
-		// Published to the sub-tasks by the release CAS of push_chain.
+		// Completion waits for every child, whether locally popped or stolen.
 		fr.remaining.store(n, std::memory_order_relaxed);
+
+		if (_scheduler == Scheduler::Stealing) {
+			// Push in reverse order: the owner takes child 0 first (LIFO).
+			// The final push is the last access to fr: its children may
+			// complete and recycle the parent immediately after publication.
+			for (int i = n - 1; i >= 0; --i) {
+				std::uint32_t c = _pool.alloc(w.cache);
+				Frame& cf = _pool.frame(c);
+				cf.task = fr.children[i];
+				cf.parent = f;
+				cf.phase = Frame::Phase::Split;
+				push_local(c);
+			}
+			return;
+		}
 
 		std::uint32_t first = WorkPool::NIL;
 		std::uint32_t prev = WorkPool::NIL;
@@ -314,13 +344,45 @@ private:
 				return; // other sub-tasks of p are still running
 			if (_merge == MergePolicy::Queued) {
 				pf.phase = Frame::Phase::Merge;
-				_pool.push(p);
+				push_local(p);
 				return;
 			}
 			pf.task->merge(&pf.children);
 			++w.stats.merges;
 			f = p;
 		}
+	}
+
+	// The shared WorkPool ready stack is also an overflow/injection queue.
+	// It is rarely used after startup in stealing mode.
+	void push_local(std::uint32_t f) {
+		if (_scheduler == Scheduler::Stealing &&
+		    _deques[tl_worker_id]->push_bottom(f))
+			return;
+		_pool.push(f);
+	}
+
+	std::uint32_t pop_work(int id) {
+		if (_scheduler == Scheduler::Central)
+			return _pool.pop();
+		std::uint32_t f = _deques[id]->pop_bottom();
+		if (f != WorkPool::NIL)
+			return f;
+		f = _pool.pop();
+		if (f != WorkPool::NIL)
+			return f;
+		if (_threads < 2)
+			return WorkPool::NIL;
+		// Rotate victims so a suspended owner cannot hide work.
+		Worker& w = _workers[id];
+		const int limit = std::min(8, _threads - 1);
+		for (int k = 0; k < limit; ++k) {
+			int victim = (id + 1 + (w.victim_cursor++ % (_threads - 1))) % _threads;
+			f = _deques[victim]->steal_top();
+			if (f != WorkPool::NIL)
+				return f;
+		}
+		return WorkPool::NIL;
 	}
 
 	// Pins worker `id` to the id-th CPU the process may use (Linux).
@@ -355,6 +417,8 @@ private:
 	int _threads;
 	MergePolicy _merge;
 	bool _pin;
+	Scheduler _scheduler;
+	std::vector<std::unique_ptr<ChaseLevDeque>> _deques;
 	bool _profiling = false;
 	Clock::time_point _t0;
 	WorkPool _pool;

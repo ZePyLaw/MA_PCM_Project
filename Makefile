@@ -26,7 +26,7 @@ BUILD    ?= build
 TESTS    := test_stack test_runner test_intvecsort
 BINS     := $(BUILD)/tsp $(TESTS:%=$(BUILD)/%)
 
-.PHONY: all test clean tsan tsan-test asan asan-test aba-demo reference print-flags
+.PHONY: all test clean tsan tsan-test asan asan-test aba-demo reference print-flags test-stealing
 
 all: $(BINS)
 
@@ -79,3 +79,8 @@ print-flags:
 clean:
 	rm -rf build
 	-$(MAKE) -C reference/tsptask-v4 clean >/dev/null 2>&1
+
+# Additional tests for the experimental Chase-Lev scheduler.
+test-stealing: $(BUILD)/test_chase_lev $(BUILD)/test_stealing_runner
+	./$(BUILD)/test_chase_lev
+	./$(BUILD)/test_stealing_runner 1
