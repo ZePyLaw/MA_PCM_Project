@@ -1,0 +1,7 @@
+policy,trial,mode,file,cities,threads,depth,bound,merge,pin,rep,time_s,distance,check,nodes,tasks,splits,solves,merges
+queued,1,stealing,data/dj38.tsp,17,256,6,global,queued,0,1,9.8991,3249,ok,3278838828,3504941,413251,3091690,413251
+inline,1,stealing,data/dj38.tsp,17,256,6,global,inline,0,1,9.78705,3249,ok,3278826333,3504937,413251,3091686,413251
+queued,2,stealing,data/dj38.tsp,17,256,6,global,queued,0,1,9.94618,3249,ok,3278834199,3504939,413251,3091688,413251
+inline,2,stealing,data/dj38.tsp,17,256,6,global,inline,0,1,9.78437,3249,ok,3278821463,3504934,413251,3091683,413251
+queued,3,stealing,data/dj38.tsp,17,256,6,global,queued,0,1,9.79311,3249,ok,3278817095,3504929,413251,3091678,413251
+inline,3,stealing,data/dj38.tsp,17,256,6,global,inline,0,1,9.85126,3249,ok,3278852787,3504954,413251,3091703,413251

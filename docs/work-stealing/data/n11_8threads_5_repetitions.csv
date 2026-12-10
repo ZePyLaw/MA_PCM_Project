@@ -1,0 +1,11 @@
+essai,machine,mode,villes,threads,profondeur,borne,merge,pin,temps_s,distance,verification,noeuds,taches
+1,phi-2,parallel,11,8,5,global,queued,0,0.0371459,3014,ok,688456,28508
+1,phi-2,stealing,11,8,5,global,queued,0,0.0219718,3014,ok,679003,28847
+2,phi-2,parallel,11,8,5,global,queued,0,0.0362661,3014,ok,658678,28255
+2,phi-2,stealing,11,8,5,global,queued,0,0.0224832,3014,ok,680010,28874
+3,phi-2,parallel,11,8,5,global,queued,0,0.041911,3014,ok,695420,28530
+3,phi-2,stealing,11,8,5,global,queued,0,0.0189898,3014,ok,678356,28830
+4,phi-2,parallel,11,8,5,global,queued,0,0.0359442,3014,ok,691382,28522
+4,phi-2,stealing,11,8,5,global,queued,0,0.0190226,3014,ok,677734,28826
+5,phi-2,parallel,11,8,5,global,queued,0,0.0364877,3014,ok,656038,28251
+5,phi-2,stealing,11,8,5,global,queued,0,0.0232089,3014,ok,677858,28810

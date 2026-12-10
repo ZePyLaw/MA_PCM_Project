@@ -1,0 +1,2 @@
+essai,machine,mode,villes,threads,profondeur,borne,merge,pin,temps_s,distance,verification,noeuds,taches,splits,solves,merges
+1,phi-2,stealing,17,256,6,global,queued,0,9.7811,3249,ok,3278820822,3504936,413251,3091685,413251
